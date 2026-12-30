@@ -1,0 +1,222 @@
+---
+title: 'Administering GitHub Enterprise with the GitHub Copilot App'
+description: 'Run a weekly, read-only GitHub Well-Architected audit of your enterprise from a Copilot app session: the repo setup, the checks, and which identity to run them as.'
+pubDate: 2026-12-20
+tags: ['GitHub Copilot', 'GitHub Enterprise', 'Well-Architected', 'Agentic SDLC', 'AI in Software Development']
+draft: false
+---
+
+Who has a Copilot seat they've never used? Which GitHub Apps can write to every repo?
+
+I use the
+[GitHub Copilot app](https://github.blog/news-insights/product-news/github-copilot-app-the-agent-native-desktop-experience/)
+to check both each week. It runs read-only scripts and groups the findings by the
+five pillars of the [GitHub Well-Architected framework](https://wellarchitected.github.com/).
+I ask Copilot to explain anything that changed before I decide what to fix.
+
+## What the audit found
+
+<Figure
+  src="/assets/audit-run.svg"
+  alt="Animated terminal replay of checks/run-all.sh. Fourteen findings appear one line at a time, grouped by pillar, with high severity in amber. A final jq line summarizes them as 4 high, 4 medium, 5 low, and 1 info."
+  caption="Fig 1. One run against a demo enterprise: 14 findings (4 high, 4 medium, 5 low, 1 info). Names replaced with placeholders."
+/>
+
+| Pillar | Finding | Next step |
+| --- | --- | --- |
+| Productivity | 1 of 2 Copilot seats never used | Reclaim the seat if the user no longer needs it |
+| Collaboration | No org ruleset requires pull requests | Check enterprise rules before requiring one approving review |
+| Application Security | Push protection off on every private repo. All Actions allowed | Enable push protection in a code security configuration. Allow only selected actions |
+| Governance | 2 GitHub Apps can write to every repo | Limit each App to the repos it needs |
+| Architecture | Default runner groups open to every repo | Separate runner groups by risk |
+
+GitHub doesn't assign these severity levels. I keep them in the scripts so the
+same finding gets the same label each week.
+
+Start new rulesets in
+[evaluate mode](https://wellarchitected.github.com/library/governance/recommendations/managing-repositories-at-scale/rulesets-best-practices/)
+and check rule insights to see which merges they'd block.
+
+## How it's wired
+
+<Figure
+  src="/assets/audit-loop.drawio.svg"
+  alt="Hand-drawn flow of one audit pass. A Copilot session in Plan mode reads AGENTS.md, runs checks/*.sh, which write findings/*.jsonl, which become a findings table. A decision diamond reads You decide. Approve leads to a proposed change, skip leads to nothing changes."
+  caption="Fig 2. One audit pass. Scripts count and the agent explains. You decide what changes."
+/>
+
+Copy the scripts and config from
+[sabajamalian/ghe-well-architected-audit](https://github.com/sabajamalian/ghe-well-architected-audit)
+into a private repo. The findings name users and repos.
+
+```text
+enterprise-config/
+├── AGENTS.md
+├── .github/github-app.yml
+└── checks/
+    ├── run-all.sh
+    ├── productivity.sh
+    ├── collaboration.sh
+    ├── appsec.sh
+    ├── governance.sh
+    └── architecture.sh
+```
+
+I start in Plan mode and set tool permissions to Ask every time so I can review
+each command. If a count is missing, `AGENTS.md` tells Copilot to flag it and
+suggest a script change. Without that rule, it may call the API again.
+
+```markdown
+# Enterprise audit rules
+
+You audit the GitHub enterprise named in `$ENT`. You do not change it.
+
+## Hard limits
+
+- Use `gh api` with GET only. Never run PUT, PATCH, DELETE, or POST yourself.
+- The one POST in this repo starts a read-only credentials export. It lives inside
+  `checks/governance.sh`. Run that script. Never call the export endpoint directly.
+- Never run `gh auth login`, `gh auth refresh`, or `gh auth switch`.
+- Never print token values, hashes, or fingerprints. Summarize credentials, do not
+  echo rows.
+- Run the scripts in `checks/` and report what they print. If a question needs a
+  number the scripts don't print, say so and propose a change to the script. Do not
+  recount or recompute results by hand.
+
+## Output
+
+Findings go to `findings/<pillar>.jsonl`, one JSON object per line:
+
+    {"pillar": "...", "id": "...", "severity": "high|medium|low|info", "resource": "...", "evidence": {}}
+
+Print a table of pillar, severity, id, and resource. Then stop. Do not open a pull
+request and do not propose a fix unless asked.
+```
+
+The [repository config file](https://docs.github.com/en/copilot/reference/github-copilot-app-reference/repository-configuration)
+adds the Audit command and gives each session the same instructions. Copilot won't
+apply a config from the repo until you review and accept it. Changes made outside
+the app need your approval again.
+
+```yaml
+instructions: |
+  This repo audits a GitHub enterprise.
+  Read AGENTS.md before running any command.
+  Audit sessions are read-only.
+
+scripts:
+  - name: Check tools
+    command: gh --version && jq --version
+    triggers:
+      - session.create
+  - name: Audit
+    command: ./checks/run-all.sh
+
+automation:
+  auto_issue_session: false
+  remote_control: false
+```
+
+## The checks
+
+Each script does its own counting and prints one JSON line per finding. The
+shortest one flags Copilot seats with no recorded activity in the past 30 days:
+
+```bash
+#!/usr/bin/env bash
+# checks/productivity.sh
+# Copilot seats with no activity in the last 30 days. Needs read:enterprise.
+set -euo pipefail
+: "${ENT:?set ENT to the enterprise slug}"
+
+cutoff=$(date -u -d '30 days ago' +%F 2>/dev/null || date -u -v-30d +%F)
+
+gh api --paginate "/enterprises/$ENT/copilot/billing/seats?per_page=100" --jq '.seats[]' \
+  | jq -c --arg cutoff "$cutoff" 'select((.last_activity_at // "0000") < $cutoff)
+      | {pillar: "productivity", id: "idle-copilot-seat", severity: "low", resource: .assignee.login,
+         evidence: {assigned: .created_at[0:10], last_activity_at, last_authenticated_at, plan_type}}'
+```
+
+| Pillar | Reads | Classic scope |
+| --- | --- | --- |
+| Productivity | `GET /enterprises/{e}/copilot/billing/seats` | `read:enterprise` |
+| Collaboration | `GET /orgs/{o}/rulesets` | `admin:org` |
+| Application Security | `GET /repos/{r}`, `GET /orgs/{o}/actions/permissions` | `admin:org` |
+| Governance | Credential export, `GET /enterprises/{e}/audit-log` | `read:enterprise`, `read:audit_log` |
+| Architecture | `GET /orgs/{o}/actions/runner-groups` | `admin:org` |
+
+My weekly prompt:
+
+```text
+Run the weekly audit for $ENT. Use the scripts in checks/. Save findings under findings/, print the findings table, and stop.
+```
+
+I use Standard in [Copilot Fusion](https://docs.github.com/en/copilot/concepts/models/copilot-fusion)
+for the audit. For a draft ruleset or a list of seats to revoke, I'd spend the
+extra credits on High. A second model can catch a wrong field name.
+
+## Who the agent runs as
+
+For interactive checks, I use my own account with read scopes so the audit log
+names me. For scheduled runs, I'd split the work between two GitHub Apps:
+
+- Install the read-only auditor App on the enterprise and each org you want to check.
+  An
+  [enterprise installation](https://docs.github.com/en/enterprise-cloud@latest/apps/using-github-apps/installing-a-github-app-on-your-enterprise)
+  alone doesn't grant org access.
+- Reserve the applier App's write access for a workflow behind an
+  [environment with required reviewers](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments).
+  The workflow waits for approval before applying a proposed change.
+
+<Figure
+  src="/assets/app-token-flow.drawio.svg"
+  alt="Hand-drawn sequence diagram with three lanes: Weekly job, Secret store, GitHub API. The job reads the App private key from the secret store, posts a signed JWT to GitHub, receives a one-hour installation token, runs checks/*.sh with that token, and gets findings back. A note says the model never sees the key."
+  caption="Fig 3. A scheduled run mints a one-hour installation token. The private key stays in the job."
+/>
+
+| Identity | Audit log names | Permissions | Token life |
+| --- | --- | --- | --- |
+| You, classic token | You | Scopes. `admin:org` includes write | Until revoked |
+| GitHub App installation | The App | Read or write per resource | 1 hour |
+
+The demo run used about a dozen core API calls. A user token gets
+[5,000 per hour](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
+I'd pick the App for its short-lived tokens and read-only access to org Actions
+settings. A classic token needs write access there.
+
+GitHub's
+[permissions table](https://docs.github.com/en/enterprise-cloud@latest/rest/authentication/permissions-required-for-github-apps)
+doesn't list the enterprise audit log for Apps. Use a human token for that check or
+[stream the log](https://docs.github.com/en/enterprise-cloud@latest/admin/monitoring-activity-in-your-enterprise/reviewing-audit-logs-for-your-enterprise/streaming-the-audit-log-for-your-enterprise)
+to your SIEM.
+
+## Check for inherited rules
+
+An org with no rulesets of its own may already inherit an enterprise rule.
+Check the enterprise rulesets page before adding one. The script only checks org
+rulesets because the [REST docs](https://docs.github.com/en/enterprise-cloud@latest/rest/enterprise-admin/rules)
+don't list an endpoint for fetching all enterprise rulesets.
+
+## Use an MCP server instead
+
+The official [GitHub MCP server](https://github.com/github/github-mcp-server)
+leaves the `governance` toolset off by default. For read-only access to rulesets
+and custom properties, start it with `--toolsets governance` and `--read-only`.
+[mcp-github-enterprise](https://github.com/dockndevai/mcp-github-enterprise)
+scores your org's settings against a baseline and starts in read-only mode.
+Add either under Customize > MCP. I'd keep `AGENTS.md` and limit the token's permissions.
+
+## Run it every week
+
+Schedule a weekly [local automation](https://docs.github.com/en/enterprise-cloud@latest/copilot/how-tos/github-copilot-app/using-automations)
+on your private copy of the repo with the prompt above. The app is in technical
+preview, so menus and limits may change.
+
+I save a copy of `findings/` before the next run so I can review just the diff.
+
+Related posts:
+
+- [Anatomy of an agentic coding session](/blog/anatomy-of-an-agentic-coding-session/)
+  covers what a session does once it's running.
+- [A verification scorecard for the agentic SDLC](/blog/a-verification-scorecard-for-the-agentic-sdlc/)
+  scores what an agent ships.
